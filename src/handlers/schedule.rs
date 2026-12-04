@@ -9,7 +9,7 @@ use axum::{
     extract::{Query, State},
     Json,
 };
-use chrono::{Datelike, Local, NaiveTime, Timelike, Weekday};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 use serde::{Deserialize, Serialize};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
@@ -187,6 +187,42 @@ pub struct NextDeparture {
     pub minutes_until_departure: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScheduleServiceDay {
+    service_date: NaiveDate,
+    day_type: &'static str,
+}
+
+fn schedule_day_type_for_date(service_date: NaiveDate) -> &'static str {
+    match service_date.weekday() {
+        Weekday::Sat => "saturday",
+        Weekday::Sun => "sunday",
+        _ => "weekday",
+    }
+}
+
+fn upcoming_schedule_days(today: NaiveDate) -> [ScheduleServiceDay; 2] {
+    let tomorrow = today.succ_opt().expect("today always has a next date");
+    [
+        ScheduleServiceDay {
+            service_date: today,
+            day_type: schedule_day_type_for_date(today),
+        },
+        ScheduleServiceDay {
+            service_date: tomorrow,
+            day_type: schedule_day_type_for_date(tomorrow),
+        },
+    ]
+}
+
+fn minutes_until_departure(
+    current_datetime: NaiveDateTime,
+    service_date: NaiveDate,
+    departure_time: NaiveTime,
+) -> i64 {
+    (service_date.and_time(departure_time) - current_datetime).num_minutes()
+}
+
 /// GET /schedules/next - najbliższe odjazdy
 ///
 /// Zwraca najbliższe odjazdy od aktualnej godziny
@@ -196,17 +232,14 @@ pub async fn next_departures(
 ) -> Result<Json<Vec<NextDeparture>>, AppError> {
     let limit = parse_next_limit(query.limit)?;
     let now = Local::now();
+    let service_days = upcoming_schedule_days(now.date_naive());
     let current_time = now.time();
-
-    let day_type = match now.weekday() {
-        Weekday::Sat => "saturday",
-        Weekday::Sun => "sunday",
-        _ => "weekday",
-    };
+    let current_datetime = now.naive_local();
 
     #[derive(sqlx::FromRow)]
     struct NextDepartureRow {
         schedule_id: Uuid,
+        service_date: NaiveDate,
         departure_time: NaiveTime,
         route_id: Uuid,
         route_name: String,
@@ -217,9 +250,25 @@ pub async fn next_departures(
     }
 
     let mut qb = QueryBuilder::<sqlx::Postgres>::new(
+        "WITH service_days(service_date, day_type, day_offset) AS (",
+    );
+    for (day_offset, service_day) in service_days.iter().enumerate() {
+        if day_offset > 0 {
+            qb.push(" UNION ALL ");
+        }
+        qb.push("SELECT ")
+            .push_bind(service_day.service_date)
+            .push("::date, ")
+            .push_bind(service_day.day_type)
+            .push("::text, ")
+            .push_bind(day_offset as i32);
+    }
+    qb.push(
         r#"
+        )
         SELECT
             s.id as schedule_id,
+            service_days.service_date,
             s.departure_time as departure_time,
             s.route_id,
             r.name as route_name,
@@ -230,16 +279,18 @@ pub async fn next_departures(
         FROM schedules s
         JOIN routes r ON s.route_id = r.id
         JOIN stops st ON s.stop_id = st.id
+        CROSS JOIN service_days
         WHERE s.is_active = true
           AND r.is_active = true
           AND st.is_active = true
-          AND s.departure_time >=
+          AND (s.day_type::text = service_days.day_type OR s.day_type = 'everyday')
+          AND ((service_days.day_offset = 0 AND s.departure_time >=
         "#,
     );
     qb.push_bind(current_time);
-    qb.push(" AND (s.day_type::text = ");
-    qb.push_bind(day_type);
-    qb.push(" OR s.day_type = 'everyday')");
+    qb.push(" ) OR (service_days.day_offset = 1 AND s.departure_time < ");
+    qb.push_bind(current_time);
+    qb.push(" ))");
 
     if let Some(stop_id) = query.stop_id {
         qb.push(" AND s.stop_id = ");
@@ -251,7 +302,7 @@ pub async fn next_departures(
         qb.push_bind(route_id);
     }
 
-    qb.push(" ORDER BY s.departure_time LIMIT ");
+    qb.push(" ORDER BY service_days.service_date, s.departure_time LIMIT ");
     qb.push_bind(limit);
 
     let rows = qb
@@ -260,24 +311,22 @@ pub async fn next_departures(
         .await
         .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
-    let current_minutes = current_time.hour() as i64 * 60 + current_time.minute() as i64;
     let departures = rows
         .into_iter()
-        .map(|row| {
-            let departure_minutes =
-                row.departure_time.hour() as i64 * 60 + row.departure_time.minute() as i64;
-
-            NextDeparture {
-                schedule_id: row.schedule_id,
-                departure_time: format_clock(row.departure_time),
-                route_id: row.route_id,
-                route_name: row.route_name,
-                route_number: row.route_number,
-                route_color: row.route_color,
-                stop_id: row.stop_id,
-                stop_name: row.stop_name,
-                minutes_until_departure: departure_minutes - current_minutes,
-            }
+        .map(|row| NextDeparture {
+            schedule_id: row.schedule_id,
+            departure_time: format_clock(row.departure_time),
+            route_id: row.route_id,
+            route_name: row.route_name,
+            route_number: row.route_number,
+            route_color: row.route_color,
+            stop_id: row.stop_id,
+            stop_name: row.stop_name,
+            minutes_until_departure: minutes_until_departure(
+                current_datetime,
+                row.service_date,
+                row.departure_time,
+            ),
         })
         .collect();
 
@@ -449,5 +498,40 @@ mod tests {
         assert!(parse_next_limit(0).is_err());
         assert!(parse_next_limit(-1).is_err());
         assert!(parse_next_limit(51).is_err());
+    }
+
+    #[test]
+    fn upcoming_schedule_days_use_the_next_calendar_day_type() {
+        let friday = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let [today, tomorrow] = upcoming_schedule_days(friday);
+
+        assert_eq!(today.day_type, "weekday");
+        assert_eq!(
+            tomorrow.service_date,
+            NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()
+        );
+        assert_eq!(tomorrow.day_type, "saturday");
+    }
+
+    #[test]
+    fn upcoming_schedule_days_handle_sunday_to_monday() {
+        let sunday = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let [today, tomorrow] = upcoming_schedule_days(sunday);
+
+        assert_eq!(today.day_type, "sunday");
+        assert_eq!(tomorrow.day_type, "weekday");
+    }
+
+    #[test]
+    fn minutes_until_departure_wraps_to_the_next_service_day() {
+        let friday = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let saturday = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let current_datetime = friday.and_hms_opt(23, 55, 0).unwrap();
+        let departure_time = NaiveTime::from_hms_opt(0, 5, 0).unwrap();
+
+        assert_eq!(
+            minutes_until_departure(current_datetime, saturday, departure_time),
+            10
+        );
     }
 }
